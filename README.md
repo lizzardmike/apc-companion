@@ -6,6 +6,11 @@ when nobody else is online.
 
 **Download:** see [Releases](../../releases/latest). Unzip, start `APC Companion.exe`, then `/reload` in game.
 
+## Updates
+From 1.0.1 on, the companion checks for new versions and shows an **Install update** button. It downloads
+only from this repository's releases, checks the SHA-256 the APC cloud announces, swaps the files and
+restarts. If anything fails, the old version keeps running.
+
 ## How it works
 - The addon records auction prices in its SavedVariables file (WoW writes it on `/reload` and logout).
 - The companion reads that file for every WoW account on the PC, uploads new prices to the APC cloud,
@@ -29,4 +34,6 @@ character or guild names. A PC is identified only by a random key.
 | `companion/build.ps1` | Builds the release folder and zip |
 
 Build (Windows): `companion\build.ps1 -Node <official node.exe from nodejs.org>`.
-Test: `node companion\test-companion.js <a copy of AuctionPriceCapture.lua>`.
+Test: `node companion\test-companion.js <a copy of AuctionPriceCapture.lua>`. Self-update:
+`node companion\test-update.js <built folder> <zip of a newer test build> <its version>` (make that build with
+`build.ps1 -Dev -Version 1.0.2 -Out <folder>`).
