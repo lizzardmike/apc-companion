@@ -1,9 +1,10 @@
 // The APC Companion window (served on 127.0.0.1 and shown in an Edge app window).
 // Colors follow the APC logo: deep navy, gold, light blue accents, green for "up".
 exports.page = String.raw`<!DOCTYPE html>
-<html lang="en">
+<html lang="en" translate="no" class="notranslate">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <title>APC Companion</title>
 <link rel="icon" href="/logo.png">
 <style>
@@ -28,7 +29,9 @@ exports.page = String.raw`<!DOCTYPE html>
   .bad .dot { background: var(--red); box-shadow: 0 0 8px var(--red); }
   main { overflow: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 16px; min-height: 0; }
   main > * { flex: none; }
-  .banner { display: none; padding: 10px 14px; border-radius: 10px; background: #3a2c10; border: 1px solid #6b5220; color: var(--gold2); }
+  .banner { display: none; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 10px; background: #3a2c10; border: 1px solid #6b5220; color: var(--gold2); }
+  .banner span { flex: 1; }
+  .banner a { color: var(--gold2); cursor: pointer; text-decoration: underline; }
   .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
   .card h3 { margin: 0 0 6px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
@@ -77,7 +80,7 @@ exports.page = String.raw`<!DOCTYPE html>
   <div class="pill" id="status"><span class="dot"></span><span id="statusText">Starting…</span></div>
 </header>
 <main>
-  <div class="banner" id="update"></div>
+  <div class="banner" id="update"><span id="updateText"></span><a id="updateNotes">What's new</a><button class="primary" id="updateInstall">Install update</button></div>
   <div class="cards">
     <div class="card"><h3>APC cloud</h3><div class="big" id="cloudState">…</div><div class="sub" id="cloudSub"></div></div>
     <div class="card"><h3>You shared</h3><div class="big gold" id="shared">0</div><div class="sub" id="sharedSub">prices since start</div></div>
@@ -124,7 +127,7 @@ const market = m => {
   const where = { 1: "US", 2: "KR", 3: "EU", 4: "TW", 5: "CN" }[region] || "Region " + region;
   return esc(where + " · " + (realm || "unknown realm") + " · " + (faction || ""));
 };
-let busy = false;
+let busy = false, firstVersion = null;
 async function post(url, body) {
   const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
   return r.json().catch(() => ({}));
@@ -143,12 +146,26 @@ async function refresh() {
   $("networkSub").textContent = c.markets.length ? "in " + c.markets.length + " market" + (c.markets.length > 1 ? "s" : "") : "in your markets";
   $("down").textContent = c.lastDownload ? ago(c.lastDownload) : "–";
   $("version").textContent = "Version " + s.version;
-  if (s.update) { $("update").style.display = "block"; $("update").textContent = "APC Companion " + s.update.latest + " is available." + (s.update.url ? " Download: " + s.update.url : ""); }
+  if (firstVersion === null) firstVersion = s.version;
+  else if (s.version !== firstVersion) return location.reload();   // the companion was updated: load its new window
+  const u = s.update;
+  $("update").style.display = u ? "flex" : "none";
+  if (u) {
+    $("updateText").textContent = u.status === "downloading" ? "Downloading APC Companion " + u.latest + "…"
+      : u.status === "installing" ? "Installing APC Companion " + u.latest + ". The companion restarts in a moment."
+      : u.status === "failed" ? "Update to " + u.latest + " failed: " + u.reason + "."
+      : "APC Companion " + u.latest + " is available." + (u.installable ? "" : " Download it from the release page.");
+    $("updateNotes").style.display = u.url ? "" : "none";
+    $("updateNotes").textContent = u.installable ? "What's new" : "Release page";
+    $("updateInstall").style.display = u.installable && u.status !== "downloading" && u.status !== "installing" ? "" : "none";
+    $("updateInstall").textContent = u.status === "failed" ? "Try again" : "Install update";
+  }
   const rows = [];
   let count = 0;
   for (const g of s.games) for (const a of g.accounts) {
     count++;
-    rows.push("<tr><td>" + esc(a.name) + "</td><td>" + (a.markets.length ? a.markets.map(m => '<span class="tag">' + market(m) + "</span>").join("") : '<span class="sub">no prices yet</span>')
+    const markets = a.markets.filter(m => m.split("/")[1]);   // captures without a realm name are not shared
+    rows.push("<tr><td>" + esc(a.name) + "</td><td>" + (markets.length ? markets.map(m => '<span class="tag">' + market(m) + "</span>").join("") : '<span class="sub">no prices yet</span>')
       + "</td><td>" + a.prices + "</td><td>" + (a.savedAt ? ago(a.savedAt) : '<span class="sub">not saved yet</span>') + '</td><td class="path" title="' + esc(g.folder) + '">'
       + esc(g.folder.split(/[\\/]/).slice(-2).join("\\")) + "</td><td>" + (g.enabled ? '<span class="green">On</span>' : '<span class="sub">Paused</span>') + "</td></tr>");
   }
@@ -163,6 +180,13 @@ for (const id of ["startWithWindows", "relay"]) $(id).addEventListener("change",
   busy = true; await post("/api/settings", { [id]: e.target.checked }); busy = false; refresh();
 });
 $("rescan").onclick = async () => { await post("/api/rescan"); refresh(); };
+$("updateNotes").onclick = () => post("/api/open-release");
+$("updateInstall").onclick = async () => {
+  $("updateInstall").style.display = "none";
+  const r = await post("/api/update");
+  if (!r.ok && r.reason) alert(r.reason);
+  refresh();
+};
 $("addFolder").onclick = async () => {
   const r = await post("/api/folder", { path: $("folder").value });
   if (r.ok) $("folder").value = ""; else alert(r.reason || "Could not add that folder.");
