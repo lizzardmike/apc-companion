@@ -76,7 +76,8 @@ async function start({ port = 8742, dataFile, publishMs = 60000, clock } = {}) {
     } else if (request.method === "GET" && url.pathname === "/v1/markets") {
       send(response, 200, { version: 1, markets: store.markets() });
     } else if (request.method === "GET" && url.pathname === "/v1/companion") {
-      send(response, 200, { latest: process.env.APC_COMPANION_LATEST || "1.0.0", url: "" });
+      send(response, 200, { latest: process.env.APC_COMPANION_LATEST || "1.0.0", url: process.env.APC_COMPANION_URL || "",
+      zip: process.env.APC_COMPANION_ZIP || "", sha256: process.env.APC_COMPANION_SHA256 || "" });
     } else if (request.method === "GET" && url.pathname === "/v1/health") {
       send(response, 200, { ok: true, prices: store.prices.size, markets: store.markets().length, publishedAt });
     } else send(response, 404, { ok: false, reason: "not found" });
