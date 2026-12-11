@@ -63,7 +63,9 @@ async function start({ port = 8742, dataFile, publishMs = 60000, clock } = {}) {
         let body;
         try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
         catch { return send(response, 400, { ok: false, reason: "not JSON" }); }
-        const result = store.accept(body?.key, body?.observations);
+        // APC_TRUST_IP_HEADER (tests only): take the uploader address from a header, to simulate other networks.
+        const ip = (process.env.APC_TRUST_IP_HEADER && request.headers[process.env.APC_TRUST_IP_HEADER]) || request.socket.remoteAddress;
+        const result = store.accept(body?.key, body?.observations, ip);
         send(response, result.status, result);
       });
     } else if (request.method === "GET" && url.pathname === "/v1/market") {
