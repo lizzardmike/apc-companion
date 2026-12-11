@@ -12,7 +12,35 @@ const defaults = {
   maxUnitCopper: 100000 * 10000,     // 100 000 gold per unit
   maxQuantity: 10000000,
   uploadsPerMinute: 30,              // per install key
+  // Trust: a price more than outlierFactor away from the current one is held until confirmed.
+  outlierFactor: 4,
+  staleBaselineSeconds: 24 * 3600,   // a current price older than this protects nothing
+  holdSeconds: 24 * 3600,            // held prices wait this long for a confirmation
+  confirmTolerance: 0.25,            // a confirmation must be within 25 % of the held price
+  confirmGapSeconds: 60,             // and seen at a different time (not the same relayed sighting)
 };
+
+// Decides what to do with a valid row. current = stored { unitCopper, observedAt } or null,
+// held = recent held rows for the same item [{ unitCopper, observedAt, by, src, heldAt }],
+// row carries by (contributor) and src (network). Returns "accept" | "hold" | "older".
+function trustDecision(limits, current, row, held, now) {
+  if (!current) return "accept";
+  if (row.observedAt <= current.observedAt) return "older";
+  const ratio = row.unitCopper / current.unitCopper;
+  if (ratio <= limits.outlierFactor && ratio >= 1 / limits.outlierFactor) return "accept";
+  if (current.observedAt < now - limits.staleBaselineSeconds) return "accept";
+  const confirmed = held.some(h => h.heldAt >= now - limits.holdSeconds && h.by !== row.by && h.src !== row.src
+    && Math.abs(h.unitCopper / row.unitCopper - 1) <= limits.confirmTolerance
+    && Math.abs(h.observedAt - row.observedAt) >= limits.confirmGapSeconds);
+  return confirmed ? "accept" : "hold";
+}
+
+// Network of an uploader (IPv4 /24, IPv6 /48), one-way hashed: two keys from one home count as one source.
+function sourceOf(ip) {
+  const text = String(ip || "").replace(/^::ffff:/, "");
+  const network = text.includes(".") ? text.split(".").slice(0, 3).join(".") : text.split(":").slice(0, 3).join(":");
+  return createHash("sha256").update("src:" + network).digest("hex").slice(0, 12);
+}
 
 const validItemId = id => Number.isInteger(id) && id > 0 && id <= 2147483647;
 const positive = n => Number.isSafeInteger(n) && n > 0;
@@ -26,6 +54,7 @@ class PriceStore {
     this.clock = clock;
     this.prices = new Map();   // "market/itemId" -> { market, itemId, unitCopper, quantity, observedAt, by }
     this.uploads = new Map();  // key -> [unix seconds of recent uploads]
+    this.held = new Map();     // "market/itemId" -> outliers waiting for a confirmation (not saved)
     this.version = 0;          // bumps on every change, so callers know when to rebuild or save
   }
 
@@ -41,8 +70,8 @@ class PriceStore {
     return null;
   }
 
-  // Returns { ok, status, accepted, updated, rejected, reason }.
-  accept(key, rows) {
+  // Returns { ok, status, accepted, updated, held, rejected, reason }. ip = uploader address (for trust).
+  accept(key, rows, ip) {
     if (typeof key !== "string" || !KEY.test(key)) return { ok: false, status: 401, reason: "bad key" };
     if (!Array.isArray(rows)) return { ok: false, status: 400, reason: "observations must be a list" };
     if (rows.length > this.limits.maxRowsPerUpload) return { ok: false, status: 413, reason: "too many rows" };
@@ -51,22 +80,30 @@ class PriceStore {
     if (recent.length >= this.limits.uploadsPerMinute) return { ok: false, status: 429, reason: "slow down" };
     recent.push(now);
     this.uploads.set(key, recent);
-    const by = contributorOf(key);
-    let accepted = 0, updated = 0;
+    const by = contributorOf(key), src = sourceOf(ip);
+    let accepted = 0, updated = 0, heldCount = 0;
     const rejected = {};
     for (const row of rows) {
       const reason = this.rejectRow(row, now);
       if (reason) { rejected[reason] = (rejected[reason] || 0) + 1; continue; }
       accepted++;
       const id = row.market + "/" + row.itemId;
-      const previous = this.prices.get(id);
-      if (previous && previous.observedAt >= row.observedAt) continue;
+      const waiting = (this.held.get(id) || []).filter(h => h.heldAt >= now - this.limits.holdSeconds);
+      const decision = trustDecision(this.limits, this.prices.get(id) || null, { ...row, by, src }, waiting, now);
+      if (decision === "older") continue;
+      if (decision === "hold") {
+        waiting.push({ unitCopper: row.unitCopper, quantity: row.quantity, observedAt: row.observedAt, by, src, heldAt: now });
+        this.held.set(id, waiting.slice(-20));
+        heldCount++;
+        continue;
+      }
       this.prices.set(id, { market: row.market, itemId: row.itemId, unitCopper: row.unitCopper,
         quantity: row.quantity, observedAt: row.observedAt, by });
+      this.held.delete(id);
       updated++;
     }
     if (updated) this.version++;
-    return { ok: true, status: 200, accepted, updated, rejected };
+    return { ok: true, status: 200, accepted, updated, held: heldCount, rejected };
   }
 
   prune() {
@@ -115,4 +152,4 @@ function observationsFromMarketFile(file) {
     .map(([itemId, unitCopper, quantity, observedAt]) => ({ market: file.market, itemId, unitCopper, quantity, observedAt }));
 }
 
-module.exports = { PriceStore, observationsFromMarketFile, contributorOf, MARKET, KEY, defaults };
+module.exports = { PriceStore, observationsFromMarketFile, contributorOf, sourceOf, trustDecision, MARKET, KEY, defaults };
