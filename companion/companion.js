@@ -15,7 +15,7 @@ const { execFile, spawn } = require("node:child_process");
 const { parseSnapshots, mergeSnapshots, networkLua, cloudClient, writeIfChanged } = require("../board.js");
 const { page } = require("./page.js");
 
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";   // build.ps1 reads this for the tray program and the zip name
 const APP_ID = "apc-companion";
 const defaultCloud = "https://apc-prices.apc-prices.workers.dev";
 const home = process.env.APC_COMPANION_HOME || path.join(process.env.APPDATA || process.cwd(), "APC Companion");
@@ -166,7 +166,7 @@ async function syncOnce() {
     state.cloud.error = null;
     state.cloud.markets = cloud.markets();
   } catch (error) {
-    const problem = error.cause?.code || error.code || error.message;
+    const problem = friendly(error.cause?.code || error.code || error.message);
     if (state.cloud.ok !== false || state.cloud.error !== problem) log("Cannot reach the APC cloud (" + problem + "). Retrying.", "warn");
     state.cloud.ok = false;
     state.cloud.error = problem;
@@ -178,15 +178,74 @@ async function syncOnce() {
   }
 }
 
+// ---------- updates ----------
+// The cloud names the newest version, its release page, its zip and the zip's SHA-256. "Install update"
+// downloads the zip (only from this project's GitHub releases), checks the SHA-256, leaves it in
+// <home>\update\ with pending.json, and exits with code 3. The tray launcher then checks the zip again,
+// swaps the files (keeping the old ones until the new version starts) and starts the new version.
+const releasePages = process.env.APC_COMPANION_UPDATE_PREFIX || "https://github.com/lizzardmike/apc-companion/releases/";
+const updateDir = path.join(home, "update");
+const UPDATE_EXIT = 3;
+const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number);
+  for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
 async function checkUpdate() {
   try {
-    const response = await fetch(settings.cloudUrl + "/v1/companion");
+    const response = await fetch(settings.cloudUrl + "/v1/companion", { signal: AbortSignal.timeout(15000) });
     if (!response.ok) return;
     const info = await response.json();
-    const newer = (a, b) => { const x = a.split(".").map(Number), y = b.split(".").map(Number);
-      for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
-    state.update = info.latest && newer(info.latest, VERSION) ? { latest: info.latest, url: info.url || "" } : null;
+    if (!(info.latest && /^\d+\.\d+\.\d+$/.test(info.latest) && newer(info.latest, VERSION))) { state.update = null; return; }
+    const previous = state.update;
+    if (previous && (previous.status === "downloading" || previous.status === "installing")) return;   // busy with it
+    const installable = typeof info.zip === "string" && info.zip.startsWith(releasePages + "download/")
+      && typeof info.sha256 === "string" && /^[0-9a-f]{64}$/i.test(info.sha256);
+    const same = previous && previous.latest === info.latest;
+    state.update = { latest: info.latest, url: typeof info.url === "string" && info.url.startsWith(releasePages) ? info.url : "",
+      installable, status: same ? previous.status : null, reason: same ? previous.reason : null };
+    update = installable ? { zip: info.zip, sha256: info.sha256.toLowerCase() } : null;
+    if (!same) log("APC Companion " + info.latest + " is available", "info");
   } catch { /* offline: try again later */ }
+}
+let update = null;
+async function installUpdate() {
+  const wanted = state.update;
+  if (!wanted || !wanted.installable || !update) return { ok: false, reason: "No update to install." };
+  if (wanted.status === "downloading" || wanted.status === "installing") return { ok: true };
+  if (!process.env.APC_COMPANION_LAUNCHER) return { ok: false, reason: "Start APC Companion.exe to install updates." };
+  wanted.status = "downloading"; wanted.reason = null;
+  log("Downloading APC Companion " + wanted.latest);
+  try {
+    const response = await fetch(update.zip, { signal: AbortSignal.timeout(10 * 60000) });
+    if (!response.ok) throw new Error("download failed (HTTP " + response.status + ")");
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length > 300 * 1024 * 1024) throw new Error("download is too large");
+    const sha256 = require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+    if (sha256 !== update.sha256) throw new Error("the download does not match its fingerprint, so it was not installed");
+    await fs.rm(updateDir, { recursive: true, force: true });
+    await fs.mkdir(updateDir, { recursive: true });
+    const zipFile = path.join(updateDir, "APC-Companion-" + wanted.latest + ".zip");
+    await fs.writeFile(zipFile, bytes);
+    await fs.writeFile(path.join(updateDir, "pending.json"), JSON.stringify({ version: wanted.latest, zip: zipFile, sha256 }));
+    wanted.status = "installing";
+    log("Installing APC Companion " + wanted.latest + ": the companion restarts in a moment", "ok");
+    setTimeout(() => process.exit(UPDATE_EXIT), 1500);
+    return { ok: true };
+  } catch (error) {
+    wanted.status = "failed";
+    wanted.reason = friendly(error.cause?.code || error.code || error.message);
+    log("Update failed: " + wanted.reason + ". Still running " + VERSION + ".", "warn");
+    return { ok: false, reason: wanted.reason };
+  }
+}
+// Plain words instead of raw network error codes.
+function friendly(problem) {
+  const words = { ECONNREFUSED: "no connection", ENOTFOUND: "no internet connection", EAI_AGAIN: "no internet connection",
+    ETIMEDOUT: "the connection timed out", ECONNRESET: "the connection was interrupted", UND_ERR_CONNECT_TIMEOUT: "the connection timed out",
+    TimeoutError: "the connection timed out", "fetch failed": "no connection" };
+  return words[problem] || String(problem);
+}
+function openInBrowser(url) {
+  if (!/^https:\/\//.test(url)) return;
+  spawn("explorer.exe", [url], { detached: true, stdio: "ignore" }).unref();
 }
 
 // ---------- start with Windows ----------
@@ -219,7 +278,8 @@ function openWindow() {
     path.join(process.env.ProgramFiles || "C:\\Program Files", "Microsoft", "Edge", "Application", "msedge.exe")];
   const edge = edges.find(file => fss.existsSync(file));
   if (edge) {
-    spawn(edge, ["--app=" + url, "--window-size=1040,720", "--user-data-dir=" + path.join(home, "window")],
+    // No "Translate this page?" prompt: the window is the app's own English UI.
+    spawn(edge, ["--app=" + url, "--window-size=1040,720", "--disable-features=Translate,msTranslate", "--user-data-dir=" + path.join(home, "window")],
       { detached: true, stdio: "ignore" }).unref();
   } else {
     spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore", windowsHide: true }).unref();
@@ -274,11 +334,21 @@ async function handle(request, response) {
     const body = await readBody(request);
     const folder = typeof body.path === "string" ? body.path.trim().replace(/^"|"$/g, "") : "";
     if (!folder || !(await exists(folder))) return send(400, { ok: false, reason: "That folder does not exist." });
+    // Keep the folder only if APC is really in it (or in a flavor folder like _classic_era_ under it).
+    const hasApc = (await gameFoldersUnder(folder)).length > 0 || await exists(path.join(folder, "Interface", "AddOns", "AuctionPriceCapture"));
+    if (!hasApc) return send(400, { ok: false, reason: "No Auction Price Capture install found in that folder." });
     if (!settings.extraFolders.includes(folder)) settings.extraFolders.push(folder);
     await saveSettings();
     await rescan("folder added");
-    const found = games.some(g => g.folder === folder || g.folder.startsWith(folder + path.sep));
-    return send(found ? 200 : 400, found ? { ok: true } : { ok: false, reason: "No Auction Price Capture install found in that folder." });
+    return send(200, { ok: true });
+  }
+  if (request.method === "POST" && url.pathname === "/api/update") {
+    const result = await installUpdate();
+    return send(result.ok ? 200 : 400, result);
+  }
+  if (request.method === "POST" && url.pathname === "/api/open-release") {
+    if (state.update && state.update.url) openInBrowser(state.update.url);
+    return send(200, { ok: true });
   }
   if (request.method === "POST" && url.pathname === "/api/rescan") { await rescan("rescan"); return send(200, { ok: true }); }
   if (request.method === "POST" && url.pathname === "/api/quit") {
@@ -318,7 +388,7 @@ async function main() {
   loop();
   setInterval(() => rescan("periodic check").catch(() => {}), 10 * 60000);
   checkUpdate();
-  setInterval(checkUpdate, 6 * 3600000);
+  setInterval(checkUpdate, Number(process.env.APC_COMPANION_UPDATE_MS || 3 * 3600000));
   if (!noWindow) openWindow();
 }
 
